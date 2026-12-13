@@ -1,29 +1,55 @@
 package main
 
 import (
+	"errors"
 	"fmt"
 	"strconv"
+	"time"
+
+	"slotter/internal/schedule"
 )
 
-type Slot struct {
-	Time   string
-	Client string
+var messages = map[error]string{
+	schedule.ErrBadTime:  "Неверное время: %s",
+	schedule.ErrExists:   "Слот %s уже есть",
+	schedule.ErrNotFound: "Слота %s нет",
+	schedule.ErrNoClient: "На %s никто не записан",
+	schedule.ErrTaken:    "Слот %s уже занят",
 }
 
-var slots []Slot
+func report(err error) {
+	var te *schedule.TimeError
+	if errors.As(err, &te) {
+		if format, ok := messages[te.Err]; ok {
+			fmt.Printf(format+"\n", te.Time)
+			return
+		}
+	}
+	fmt.Println("Ошибка:", err)
+}
 
 func main() {
+	s, err := schedule.New(schedule.FileStorage{Path: "slots.json"})
+	if err != nil {
+		fmt.Println("Не смог открыть расписание:", err)
+		return
+	}
+
 	fmt.Println("Как тебя зовут?")
 	var name string
 	fmt.Scan(&name)
 	fmt.Println("Привет, " + name + "! Я Slotter, веду твое расписание")
-	fmt.Println("Команды: add, book, cancel, move, list, free, exit")
+	fmt.Println("Команды: add, book, cancel, move, list, free, next, exit")
+
+	stop := make(chan struct{})
+	go remind(s, stop)
 
 	for {
 		var cmd string
 		fmt.Scan(&cmd)
 
 		if cmd == "exit" {
+			close(stop)
 			fmt.Println("До встречи, " + name)
 			break
 		}
@@ -32,179 +58,92 @@ func main() {
 		case "add":
 			var t string
 			fmt.Scan(&t)
-			add(t)
+			if err := s.Add(t); err != nil {
+				report(err)
+				continue
+			}
+			fmt.Println("Слот " + t + " добавлен")
 		case "book":
 			var t, client string
 			fmt.Scan(&t, &client)
-			book(t, client)
+			if err := s.Book(t, client); err != nil {
+				report(err)
+				continue
+			}
+			fmt.Println("Записал на " + t + ": " + client)
 		case "cancel":
 			var t string
 			fmt.Scan(&t)
-			cancel(t)
+			client, err := s.Cancel(t)
+			if err != nil {
+				report(err)
+				continue
+			}
+			fmt.Println("Отменил запись на " + t + ": " + client)
 		case "move":
 			var from, to string
 			fmt.Scan(&from, &to)
-			move(from, to)
+			client, err := s.Move(from, to)
+			if err != nil {
+				report(err)
+				continue
+			}
+			fmt.Println("Перенес на " + to + ": " + client + " (было " + from + ")")
 		case "list":
-			list()
+			slots := s.List()
+			if len(slots) == 0 {
+				fmt.Println("Слотов пока нет")
+			}
+			for _, sl := range slots {
+				if sl.Client == "" {
+					fmt.Println(sl.Time + " свободно")
+				} else {
+					fmt.Println(sl.Time + " " + sl.Client)
+				}
+			}
 		case "free":
-			free()
+			free, total := s.Free()
+			if total == 0 {
+				fmt.Println("Слотов пока нет")
+				continue
+			}
+			fmt.Println("Свободно: " + strconv.Itoa(free) + " из " + strconv.Itoa(total))
+		case "next":
+			var t string
+			fmt.Scan(&t)
+			slot, err := s.Next(t)
+			if errors.Is(err, schedule.ErrNotFound) {
+				fmt.Println("После " + t + " свободных слотов нет")
+				continue
+			}
+			if err != nil {
+				report(err)
+				continue
+			}
+			fmt.Println("Ближайший свободный: " + slot)
 		default:
 			fmt.Println("Нет такой команды: " + cmd)
 		}
 	}
 }
 
-func minutes(t string) int {
-	if len(t) != 5 || t[2] != ':' {
-		return -1
-	}
-	for i, c := range t {
-		if i != 2 && (c < '0' || c > '9') {
-			return -1
+func remind(s *schedule.Schedule, stop chan struct{}) {
+	sent := map[string]bool{}
+	ticker := time.NewTicker(10 * time.Second)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-stop:
+			return
+		case <-ticker.C:
+			now := time.Now()
+			for _, sl := range s.Upcoming(now.Hour()*60+now.Minute(), 30) {
+				key := sl.Time + " " + sl.Client
+				if !sent[key] {
+					sent[key] = true
+					fmt.Println("Напоминание: в " + sl.Time + " придет " + sl.Client)
+				}
+			}
 		}
 	}
-	h, err := strconv.Atoi(t[:2])
-	if err != nil {
-		return -1
-	}
-	m, err := strconv.Atoi(t[3:])
-	if err != nil {
-		return -1
-	}
-	if h > 23 || m > 59 {
-		return -1
-	}
-	return h*60 + m
-}
-
-func validTime(t string) bool {
-	if minutes(t) == -1 {
-		fmt.Println("Неверное время: " + t)
-		return false
-	}
-	return true
-}
-
-func find(t string) int {
-	for i := range slots {
-		if slots[i].Time == t {
-			return i
-		}
-	}
-	return -1
-}
-
-func add(t string) {
-	if !validTime(t) {
-		return
-	}
-	if find(t) != -1 {
-		fmt.Println("Слот " + t + " уже есть")
-		return
-	}
-
-	pos := len(slots)
-	for i := range slots {
-		if minutes(slots[i].Time) > minutes(t) {
-			pos = i
-			break
-		}
-	}
-	slots = append(slots, Slot{})
-	for j := len(slots) - 1; j > pos; j-- {
-		slots[j] = slots[j-1]
-	}
-	slots[pos] = Slot{Time: t}
-	fmt.Println("Слот " + t + " добавлен")
-}
-
-func book(t, client string) {
-	if !validTime(t) {
-		return
-	}
-	i := find(t)
-	if i == -1 {
-		fmt.Println("Слота " + t + " нет")
-		return
-	}
-	if slots[i].Client != "" {
-		fmt.Println("Слот " + t + " уже занят")
-		return
-	}
-	slots[i].Client = client
-	fmt.Println("Записал на " + t + ": " + client)
-}
-
-func cancel(t string) {
-	if !validTime(t) {
-		return
-	}
-	i := find(t)
-	if i == -1 {
-		fmt.Println("Слота " + t + " нет")
-		return
-	}
-	if slots[i].Client == "" {
-		fmt.Println("На " + t + " никто не записан")
-		return
-	}
-	client := slots[i].Client
-	slots[i].Client = ""
-	fmt.Println("Отменил запись на " + t + ": " + client)
-}
-
-func move(from, to string) {
-	if !validTime(from) || !validTime(to) {
-		return
-	}
-	i := find(from)
-	if i == -1 {
-		fmt.Println("Слота " + from + " нет")
-		return
-	}
-	if slots[i].Client == "" {
-		fmt.Println("На " + from + " никто не записан")
-		return
-	}
-	j := find(to)
-	if j == -1 {
-		fmt.Println("Слота " + to + " нет")
-		return
-	}
-	if slots[j].Client != "" {
-		fmt.Println("Слот " + to + " уже занят")
-		return
-	}
-	slots[j].Client = slots[i].Client
-	slots[i].Client = ""
-	fmt.Println("Перенес на " + to + ": " + slots[j].Client + " (было " + from + ")")
-}
-
-func list() {
-	if len(slots) == 0 {
-		fmt.Println("Слотов пока нет")
-		return
-	}
-	for _, s := range slots {
-		if s.Client == "" {
-			fmt.Println(s.Time + " свободно")
-		} else {
-			fmt.Println(s.Time + " " + s.Client)
-		}
-	}
-}
-
-func free() {
-	if len(slots) == 0 {
-		fmt.Println("Слотов пока нет")
-		return
-	}
-	count := 0
-	for _, s := range slots {
-		if s.Client == "" {
-			count++
-		}
-	}
-	fmt.Println("Свободно: " + strconv.Itoa(count) + " из " + strconv.Itoa(len(slots)))
 }
