@@ -1,207 +1,186 @@
+// Package schedule управляет слотами и записями в расписании одного дня.
 package schedule
 
 import (
+	"context"
 	"errors"
-	"slices"
-	"strconv"
-	"sync"
+	"fmt"
+	"time"
 )
 
+// Ошибки расписания можно проверять с помощью errors.Is, в том числе внутри TimeError.
 var (
-	ErrBadTime  = errors.New("неверное время")
-	ErrExists   = errors.New("слот уже есть")
-	ErrNotFound = errors.New("слота нет")
-	ErrNoClient = errors.New("никто не записан")
-	ErrTaken    = errors.New("слот уже занят")
+	ErrBadTime   = errors.New("неверное время")
+	ErrBadRange  = errors.New("начало интервала должно быть раньше конца")
+	ErrBadStep   = errors.New("шаг должен быть целым положительным числом минут")
+	ErrBadClient = errors.New("имя клиента не может быть пустым")
+	ErrExists    = errors.New("слот уже есть")
+	ErrNotFound  = errors.New("слота нет")
+	ErrNoClient  = errors.New("никто не записан")
+	ErrTaken     = errors.New("слот уже занят")
 )
 
+// TimeError указывает, к какому времени относится ошибка расписания.
 type TimeError struct {
 	Time string
 	Err  error
 }
 
+// Error возвращает описание ошибки с указанием времени.
 func (e *TimeError) Error() string {
 	return e.Err.Error() + ": " + e.Time
 }
 
+// Unwrap возвращает исходную ошибку расписания.
 func (e *TimeError) Unwrap() error {
 	return e.Err
 }
 
+// Slot описывает время в формате ЧЧ:ММ и записанного клиента.
 type Slot struct {
 	Time   string `json:"time"`
 	Client string `json:"client,omitempty"`
 }
 
+// IsFree сообщает, свободен ли слот.
+func (sl Slot) IsFree() bool {
+	return sl.Client == ""
+}
+
+// Schedule проверяет команды и выполняет их в хранилище.
 type Schedule struct {
-	mu    sync.Mutex
-	slots []Slot
 	store Storage
 }
 
-func New(store Storage) (*Schedule, error) {
-	slots, err := store.Load()
-	if err != nil {
-		return nil, err
-	}
-	return &Schedule{slots: slots, store: store}, nil
+// New создаёт расписание с заданным хранилищем.
+func New(store Storage) *Schedule {
+	return &Schedule{store: store}
 }
 
-func minutes(t string) int {
-	if len(t) != 5 || t[2] != ':' {
-		return -1
+func minutes(t string) (int, error) {
+	const layout = "15:04"
+	parsed, err := time.Parse(layout, t)
+	if err != nil || len(t) != len(layout) {
+		return 0, &TimeError{Time: t, Err: ErrBadTime}
 	}
-	for i, c := range t {
-		if i != 2 && (c < '0' || c > '9') {
-			return -1
-		}
-	}
-	h, err := strconv.Atoi(t[:2])
-	if err != nil {
-		return -1
-	}
-	m, err := strconv.Atoi(t[3:])
-	if err != nil {
-		return -1
-	}
-	if h > 23 || m > 59 {
-		return -1
-	}
-	return h*60 + m
+	return parsed.Hour()*60 + parsed.Minute(), nil
 }
 
-func checkTime(t string) error {
-	if minutes(t) == -1 {
-		return &TimeError{Time: t, Err: ErrBadTime}
-	}
-	return nil
-}
-
-func (s *Schedule) search(t string) (int, bool) {
-	return slices.BinarySearchFunc(s.slots, minutes(t), func(sl Slot, m int) int {
-		return minutes(sl.Time) - m
-	})
-}
-
-func (s *Schedule) Add(t string) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if err := checkTime(t); err != nil {
+// Add добавляет один свободный слот.
+func (s *Schedule) Add(ctx context.Context, t string) error {
+	if _, err := minutes(t); err != nil {
 		return err
 	}
-	i, found := s.search(t)
-	if found {
-		return &TimeError{Time: t, Err: ErrExists}
-	}
-	s.slots = slices.Insert(s.slots, i, Slot{Time: t})
-	return s.store.Save(s.slots)
+	return s.store.Add(ctx, t)
 }
 
-func (s *Schedule) Book(t, client string) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if err := checkTime(t); err != nil {
+// Fill добавляет недостающие слоты от from включительно до to исключительно.
+// Шаг задан в минутах. Результат — число добавленных слотов.
+func (s *Schedule) Fill(ctx context.Context, from, to string, step int) (int, error) {
+	start, err := minutes(from)
+	if err != nil {
+		return 0, err
+	}
+	end, err := minutes(to)
+	if err != nil {
+		return 0, err
+	}
+	if start >= end {
+		return 0, ErrBadRange
+	}
+	if step <= 0 {
+		return 0, ErrBadStep
+	}
+
+	count := 1 + (end-start-1)/step
+	times := make([]string, count)
+	for i := range times {
+		m := start + i*step
+		times[i] = fmt.Sprintf("%02d:%02d", m/60, m%60)
+	}
+	return s.store.Fill(ctx, times)
+}
+
+// Book записывает клиента на свободное время.
+func (s *Schedule) Book(ctx context.Context, t, client string) error {
+	if _, err := minutes(t); err != nil {
 		return err
 	}
-	i, found := s.search(t)
-	if !found {
-		return &TimeError{Time: t, Err: ErrNotFound}
-	}
-	if s.slots[i].Client != "" {
-		return &TimeError{Time: t, Err: ErrTaken}
-	}
-	s.slots[i].Client = client
-	return s.store.Save(s.slots)
+	return s.store.Book(ctx, t, client)
 }
 
-func (s *Schedule) Cancel(t string) (string, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if err := checkTime(t); err != nil {
+// Cancel отменяет запись и возвращает имя клиента.
+func (s *Schedule) Cancel(ctx context.Context, t string) (string, error) {
+	if _, err := minutes(t); err != nil {
 		return "", err
 	}
-	i, found := s.search(t)
-	if !found {
-		return "", &TimeError{Time: t, Err: ErrNotFound}
-	}
-	client := s.slots[i].Client
-	if client == "" {
-		return "", &TimeError{Time: t, Err: ErrNoClient}
-	}
-	s.slots[i].Client = ""
-	return client, s.store.Save(s.slots)
+	return s.store.Cancel(ctx, t)
 }
 
-func (s *Schedule) Move(from, to string) (string, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if err := checkTime(from); err != nil {
+// Move переносит запись в свободный слот и возвращает имя клиента.
+func (s *Schedule) Move(ctx context.Context, from, to string) (string, error) {
+	if _, err := minutes(from); err != nil {
 		return "", err
 	}
-	if err := checkTime(to); err != nil {
+	if _, err := minutes(to); err != nil {
 		return "", err
 	}
-	i, found := s.search(from)
-	if !found {
-		return "", &TimeError{Time: from, Err: ErrNotFound}
-	}
-	if s.slots[i].Client == "" {
-		return "", &TimeError{Time: from, Err: ErrNoClient}
-	}
-	j, found := s.search(to)
-	if !found {
-		return "", &TimeError{Time: to, Err: ErrNotFound}
-	}
-	if s.slots[j].Client != "" {
-		return "", &TimeError{Time: to, Err: ErrTaken}
-	}
-	s.slots[j].Client = s.slots[i].Client
-	s.slots[i].Client = ""
-	return s.slots[j].Client, s.store.Save(s.slots)
+	return s.store.Move(ctx, from, to)
 }
 
-func (s *Schedule) List() []Slot {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return slices.Clone(s.slots)
+// List возвращает все слоты по возрастанию времени.
+func (s *Schedule) List(ctx context.Context) ([]Slot, error) {
+	return s.store.List(ctx)
 }
 
-func (s *Schedule) Free() (int, int) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
+// Free возвращает число свободных слотов и общее число слотов.
+func (s *Schedule) Free(ctx context.Context) (int, int, error) {
+	slots, err := s.store.List(ctx)
+	if err != nil {
+		return 0, 0, err
+	}
 	count := 0
-	for _, sl := range s.slots {
-		if sl.Client == "" {
+	for _, sl := range slots {
+		if sl.IsFree() {
 			count++
 		}
 	}
-	return count, len(s.slots)
+	return count, len(slots), nil
 }
 
-func (s *Schedule) Next(t string) (string, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if err := checkTime(t); err != nil {
+// Next возвращает ближайшее свободное время начиная с t включительно.
+func (s *Schedule) Next(ctx context.Context, t string) (string, error) {
+	if _, err := minutes(t); err != nil {
 		return "", err
 	}
-	i, _ := s.search(t)
-	for ; i < len(s.slots); i++ {
-		if s.slots[i].Client == "" {
-			return s.slots[i].Time, nil
+	slots, err := s.store.List(ctx)
+	if err != nil {
+		return "", err
+	}
+	for _, sl := range slots {
+		if sl.Time >= t && sl.IsFree() {
+			return sl.Time, nil
 		}
 	}
 	return "", &TimeError{Time: t, Err: ErrNotFound}
 }
 
-func (s *Schedule) Upcoming(now, within int) []Slot {
-	s.mu.Lock()
-	defer s.mu.Unlock()
+// Upcoming возвращает записи за следующие within минут этого дня.
+// now — число минут с полуночи.
+func (s *Schedule) Upcoming(ctx context.Context, now, within int) ([]Slot, error) {
+	slots, err := s.store.List(ctx)
+	if err != nil {
+		return nil, err
+	}
 	var out []Slot
-	for _, sl := range s.slots {
-		left := minutes(sl.Time) - now
-		if sl.Client != "" && left > 0 && left <= within {
+	for _, sl := range slots {
+		at, err := minutes(sl.Time)
+		if err != nil {
+			return nil, err
+		}
+		if left := at - now; !sl.IsFree() && left > 0 && left <= within {
 			out = append(out, sl)
 		}
 	}
-	return out
+	return out, nil
 }
